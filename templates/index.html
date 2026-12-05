@@ -399,6 +399,7 @@
           <canvas class="bar-canvas" id="alerts-events" height="150"></canvas>
         </div>
         <div class="panel span-2"><div class="panel-title">IP paling aktif (7 hari)</div><div id="alerts-ips"></div></div>
+        <div class="panel span-2"><div class="panel-title">IP diblokir sekarang <span class="dmuted" id="banned-count"></span></div><div id="alerts-banned"></div></div>
         <div class="panel span-2"><div class="panel-title">Percobaan injeksi terbaru</div><div id="alerts-injections"></div></div>
         <div class="panel span-2"><div class="panel-title">Kegagalan pengiriman terbaru</div><div id="alerts-failures"></div></div>
       </div>
@@ -496,6 +497,37 @@
       <div class="lf-actions">
         <button type="button" class="tb-btn" id="fw-cancel">Batal</button>
         <button type="submit" class="tb-btn lf-apply" id="fw-apply">Terapkan</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ══ MODAL: BUKA BLOKIR MASSAL ═════════════════════════ -->
+<div class="modal-overlay" id="ub-modal" role="dialog" aria-modal="true" aria-labelledby="ub-modal-title">
+  <div class="modal-box limits-modal-box">
+    <div class="modal-header">
+      <span id="ub-modal-title">BUKA BLOKIR MASSAL</span>
+      <button class="modal-close" id="ub-modal-close" type="button" aria-label="Tutup">✕</button>
+    </div>
+    <form id="ub-form" class="limits-form" autocomplete="off" novalidate>
+      <div class="lf-warnings">
+        <div>⚠ IP yang dilepas bisa langsung mencoba login lagi. Pastikan IP ini memang salah blokir.</div>
+        <div>Jika penyebabnya masih ada (mis. password lama tersimpan di klien email), Fail2ban akan memblokirnya lagi.</div>
+      </div>
+      <div class="ub-summary" id="ub-summary"></div>
+      <label class="lf-field">
+        <span class="lf-label">Ketik <code id="ub-confirm-word"></code> (jumlah IP) untuk konfirmasi</span>
+        <span class="lf-input"><input type="text" id="ub-confirm" inputmode="numeric" autocomplete="off" spellcheck="false"></span>
+      </label>
+      <label class="lf-field">
+        <span class="lf-label">Konfirmasi password dashboard</span>
+        <span class="lf-input"><input type="password" id="ub-password" autocomplete="current-password" required></span>
+      </label>
+      <div id="ub-status" class="lf-status" role="status" aria-live="polite"></div>
+      <div class="ub-results" id="ub-results"></div>
+      <div class="lf-actions">
+        <button type="button" class="tb-btn" id="ub-cancel">Batal</button>
+        <button type="submit" class="tb-btn lf-apply" id="ub-apply">Buka blokir</button>
       </div>
     </form>
   </div>

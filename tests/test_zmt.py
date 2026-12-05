@@ -283,6 +283,27 @@ calls.clear(); ok_, _ = FW.unban("198.51.100.7", "ufw")
 check("ban: unban ufw deletes rule and stops timer", ok_ and any(c[-5:] == [FW.UFW, "delete", "deny", "from", "198.51.100.7"] for c in calls)
       and any(c[:2] == [FW.SYSTEMCTL, "stop"] and "zmt-unban-198-51-100-7.timer" in c for c in calls))
 FW._run = _orig
+# 13b) Bulk unban (no real fail2ban/ufw executed)
+calls.clear(); FW._run = fake_ban
+res = FW.unban_many([("45.33.32.156", "fail2ban", "postfix-sasl"), ("45.33.32.157", "fail2ban", "postfix-sasl"),
+                     ("45.33.32.158", "fail2ban", "sshd"), ("198.51.100.7", "ufw", "")])
+check("bulk: one unbanip call per jail with all its IPs",
+      [FW.F2B, "set", "postfix-sasl", "unbanip", "45.33.32.156", "45.33.32.157"] in calls
+      and [FW.F2B, "set", "sshd", "unbanip", "45.33.32.158"] in calls)
+check("bulk: ufw rule deleted, results in input order", [r["ip"] for r in res] == ["45.33.32.156", "45.33.32.157", "45.33.32.158", "198.51.100.7"]
+      and all(r["ok"] for r in res) and any(c[-5:] == [FW.UFW, "delete", "deny", "from", "198.51.100.7"] for c in calls))
+def fake_multi_fail(cmd, timeout=30):
+    calls.append(cmd)
+    if cmd[:2] == [FW.F2B, "set"] and len(cmd) > 5: return 255, "", "old fail2ban"
+    if cmd[:2] == [FW.F2B, "set"] and cmd[-1] == "45.33.32.157": return 1, "", "not banned"
+    return 0, "", ""
+calls.clear(); FW._run = fake_multi_fail
+res = FW.unban_many([("45.33.32.156", "fail2ban", "postfix-sasl"), ("45.33.32.157", "fail2ban", "postfix-sasl")])
+check("bulk: falls back per IP and reports each result", [r["ok"] for r in res] == [True, False]
+      and [FW.F2B, "set", "postfix-sasl", "unbanip", "45.33.32.156"] in calls)
+check("bulk: bad jail / method refused before running anything", fw_rej(FW.unban_many, [("45.33.32.156", "fail2ban", "x; reboot")])
+      and fw_rej(FW.unban_many, [("45.33.32.156", "iptables", "")]))
+FW._run = _orig
 # 14) Alert handling recommendations
 import alert_advice as AA
 own = {"203.0.113.250"}

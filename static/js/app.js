@@ -944,6 +944,7 @@ const FW_RISK = {
 };
 const fw = { data: null, editable: false, svc: null, action: null, minutes: 15, timer: null };
 const ban = { ips: [], state: null, method: null, minutes: 1440, busy: false };
+const ub = { sel: new Set(), filter: '', q: '', page: 1, perPage: 25, max: 50, busy: false };
 const BAN_DUR = { 60: '1 jam', 1440: '24 jam', 10080: '7 hari' };
 
 function fmtCountdown(sec) {
@@ -1370,20 +1371,178 @@ function renderIps() {
         <td class="num ${r.sasl_fail ? 'txt-amber' : ''}">${fmtNum(r.sasl_fail)}</td><td class="dmuted nowrap">${esc(r.last)}</td>
         <td class="nowrap">${banCell(r.ip)}</td></tr>`).join('')}</tbody></table>` : '<div class="dnote">Tidak ada event dalam 7 hari.</div>';
 
-  // IP yang sedang diblokir tapi tidak ada di daftar teratas
-  const shown = new Set(ips.map(r => r.ip));
-  const others = Object.entries((ban.state || {}).banned || {}).filter(([ip]) => !shown.has(ip)).slice(0, 20);
-  const extra = others.length ? `<div class="fw-audit-title">Diblokir sekarang (lainnya)</div>
-    <table class="mini-table"><colgroup><col style="width:150px"><col><col style="width:160px"></colgroup><tbody>
-    ${others.map(([ip, m]) => `<tr><td class="mono">${esc(ip)}</td><td class="dmuted">${esc(m.join(', '))}</td><td class="nowrap">${banCell(ip)}</td></tr>`).join('')}
-    </tbody></table>` : '';
-
-  box.innerHTML = controls + table + extra;
+  box.innerHTML = controls + table;
+  renderBanned();
   const ms = document.getElementById('ban-method');
   if (ms) ms.addEventListener('change', () => { ban.method = ms.value; renderIps(); });
   const mm = document.getElementById('ban-minutes');
   if (mm) mm.addEventListener('change', () => { ban.minutes = parseInt(mm.value); });
   box.querySelectorAll('.ban-btn').forEach(b => b.addEventListener('click', () => banAction(b.dataset.ip, b.dataset.act, b)));
+}
+
+// ── Daftar IP diblokir + buka blokir massal ────────────────
+const ubKey = (r) => `${r.ip}|${r.src}`;
+
+function bannedRows() {
+  const rows = [];
+  for (const [ip, srcs] of Object.entries((ban.state || {}).banned || {})) {
+    for (const src of srcs) {
+      const f2b = src.startsWith('fail2ban:');
+      rows.push({ ip, src, method: f2b ? 'fail2ban' : 'ufw', jail: f2b ? src.slice(9) : '' });
+    }
+  }
+  return rows.sort((a, b) => a.src.localeCompare(b.src) || a.ip.localeCompare(b.ip, undefined, { numeric: true }));
+}
+
+function ubFiltered(rows) {
+  const q = ub.q.trim().toLowerCase();
+  return rows.filter(r => (!ub.filter || r.src === ub.filter) && (!q || r.ip.toLowerCase().includes(q)));
+}
+
+function renderBanned() {
+  const box = document.getElementById('alerts-banned');
+  if (!box) return;
+  const cnt = document.getElementById('banned-count');
+  if (!ban.state || ban.state.error) {
+    box.innerHTML = `<div class="dnote">${ban.state ? 'Status blokir tidak terbaca.' : 'Memuat…'}</div>`;
+    if (cnt) cnt.textContent = '';
+    return;
+  }
+  const all = bannedRows();
+  const keys = new Set(all.map(ubKey));
+  for (const k of [...ub.sel]) if (!keys.has(k)) ub.sel.delete(k);   // sudah dilepas di tempat lain
+  if (cnt) cnt.textContent = all.length ? `· ${all.length}` : '';
+  if (!all.length) { box.innerHTML = '<div class="dnote">Tidak ada IP yang sedang diblokir.</div>'; return; }
+
+  const sources = [...new Set(all.map(r => r.src))];
+  if (ub.filter && !sources.includes(ub.filter)) ub.filter = '';
+  const rows = ubFiltered(all);
+  const pages = Math.max(1, Math.ceil(rows.length / ub.perPage));
+  ub.page = Math.min(Math.max(1, ub.page), pages);
+  const view = rows.slice((ub.page - 1) * ub.perPage, ub.page * ub.perPage);
+  const edit = fw.editable;
+  const allViewSel = view.length && view.every(r => ub.sel.has(ubKey(r)));
+  const srcLabel = (s) => s === 'ufw' ? 'UFW deny' : 'Fail2ban · ' + s.slice(9);
+
+  box.innerHTML = `<div class="ban-controls">
+      <label>Sumber <select class="tb-select" id="ub-filter"><option value="">Semua (${all.length})</option>${sources.map(s =>
+        `<option value="${esc(s)}" ${s === ub.filter ? 'selected' : ''}>${esc(srcLabel(s))} (${all.filter(r => r.src === s).length})</option>`).join('')}</select></label>
+      <label>Cari IP <input class="tb-select ub-search" id="ub-search" type="search" value="${esc(ub.q)}" spellcheck="false"></label>
+      ${edit ? `<button class="tb-btn ub-pick" type="button" id="ub-pick-all">Pilih semua hasil (maks ${ub.max})</button>
+        <button class="tb-btn ub-pick" type="button" id="ub-clear" ${ub.sel.size ? '' : 'disabled'}>Kosongkan</button>
+        <button class="tb-btn ban-btn" type="button" id="ub-open" ${ub.sel.size ? '' : 'disabled'}>🔓 Buka blokir (${ub.sel.size})</button>` : ''}
+    </div>
+    ${rows.length ? `<table class="mini-table">
+      <colgroup>${edit ? '<col style="width:34px">' : ''}<col style="width:170px"><col><col style="width:90px"></colgroup>
+      <thead><tr>${edit ? `<th><input type="checkbox" id="ub-all-view" aria-label="Pilih halaman ini" ${allViewSel ? 'checked' : ''}></th>` : ''}
+        <th>IP</th><th>Sumber</th><th></th></tr></thead>
+      <tbody>${view.map(r => `<tr>${edit ? `<td><input type="checkbox" class="ub-cb" data-key="${esc(ubKey(r))}" aria-label="Pilih ${esc(r.ip)}" ${ub.sel.has(ubKey(r)) ? 'checked' : ''}></td>` : ''}
+        <td class="mono">${esc(r.ip)}</td><td class="dmuted">${esc(srcLabel(r.src))}</td>
+        <td class="nowrap">${edit ? `<button class="tb-btn ban-btn ban-btn-un" type="button" data-ip="${esc(r.ip)}" data-act="unban">UNBAN</button>` : ''}</td></tr>`).join('')}</tbody></table>`
+      : '<div class="dnote">Tidak ada IP yang cocok dengan filter.</div>'}
+    ${pages > 1 ? `<div class="ub-pager"><button class="tb-btn ub-pick" type="button" data-pg="${ub.page - 1}" ${ub.page <= 1 ? 'disabled' : ''}>‹</button>
+      <span class="dmuted">Halaman ${ub.page} / ${pages} · ${rows.length} IP</span>
+      <button class="tb-btn ub-pick" type="button" data-pg="${ub.page + 1}" ${ub.page >= pages ? 'disabled' : ''}>›</button></div>` : ''}`;
+
+  const el = id => document.getElementById(id);
+  el('ub-filter').addEventListener('change', e => { ub.filter = e.target.value; ub.page = 1; renderBanned(); });
+  let st;
+  el('ub-search').addEventListener('input', e => { clearTimeout(st); st = setTimeout(() => {
+    ub.q = e.target.value; ub.page = 1; renderBanned();
+    const s2 = el('ub-search'); s2.focus(); s2.setSelectionRange(s2.value.length, s2.value.length);
+  }, 250); });
+  box.querySelectorAll('[data-pg]').forEach(b => b.addEventListener('click', () => { ub.page = parseInt(b.dataset.pg); renderBanned(); }));
+  box.querySelectorAll('.ban-btn-un').forEach(b => b.addEventListener('click', () => banAction(b.dataset.ip, 'unban', b)));
+  if (!edit) return;
+  const toggle = (k, on) => {
+    if (on && !ub.sel.has(k) && ub.sel.size >= ub.max) { showToast(`Maksimal ${ub.max} IP per aksi`, 'warning'); return false; }
+    on ? ub.sel.add(k) : ub.sel.delete(k); return true;
+  };
+  box.querySelectorAll('.ub-cb').forEach(cb => cb.addEventListener('change', () => {
+    if (!toggle(cb.dataset.key, cb.checked)) cb.checked = false;
+    renderBanned();
+  }));
+  el('ub-all-view')?.addEventListener('change', e => { for (const r of view) if (!toggle(ubKey(r), e.target.checked)) break; renderBanned(); });
+  el('ub-pick-all').addEventListener('click', () => { for (const r of rows) if (!toggle(ubKey(r), true)) break; renderBanned(); });
+  el('ub-clear').addEventListener('click', () => { ub.sel.clear(); renderBanned(); });
+  el('ub-open').addEventListener('click', ubOpen);
+}
+
+function ubSelected() {
+  return bannedRows().filter(r => ub.sel.has(ubKey(r)));
+}
+
+function ubOpen() {
+  const sel = ubSelected();
+  if (!sel.length) return;
+  const el = id => document.getElementById(id);
+  const groups = {};
+  sel.forEach(r => { groups[r.src] = (groups[r.src] || 0) + 1; });
+  el('ub-summary').innerHTML = `<div><b>${sel.length}</b> IP akan dilepas:</div><ul>${Object.entries(groups).map(([s, n]) =>
+    `<li>${esc(s === 'ufw' ? 'UFW deny' : 'Fail2ban jail ' + s.slice(9))}: <b>${n}</b></li>`).join('')}</ul>
+    <div class="ub-iplist mono">${sel.map(r => esc(r.ip)).join(', ')}</div>`;
+  el('ub-confirm-word').textContent = String(sel.length);
+  el('ub-confirm').value = ''; el('ub-password').value = '';
+  el('ub-status').textContent = ''; el('ub-status').className = 'lf-status';
+  el('ub-results').innerHTML = '';
+  el('ub-apply').disabled = false; el('ub-apply').hidden = false;
+  el('ub-modal').classList.add('show');
+  setTimeout(() => el('ub-confirm').focus(), 50);
+}
+
+function ubClose() {
+  if (ub.busy) return;
+  document.getElementById('ub-modal').classList.remove('show');
+  document.getElementById('ub-password').value = '';
+}
+
+function initBulkUnban() {
+  const modal = document.getElementById('ub-modal');
+  if (!modal) return;
+  const el = id => document.getElementById(id);
+  const status = (m, c = '') => { el('ub-status').innerHTML = m; el('ub-status').className = 'lf-status' + (c ? ' ' + c : ''); };
+  el('ub-modal-close').addEventListener('click', ubClose);
+  el('ub-cancel').addEventListener('click', ubClose);
+  modal.addEventListener('click', e => { if (e.target === modal) ubClose(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && modal.classList.contains('show')) ubClose(); });
+  el('ub-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (ub.busy) return;
+    const sel = ubSelected();
+    if (el('ub-confirm').value.trim() !== String(sel.length)) { status(`Ketik <code>${sel.length}</code> untuk konfirmasi.`, 'err'); el('ub-confirm').focus(); return; }
+    const pwd = el('ub-password').value;
+    if (!pwd) { status('Masukkan password dashboard.', 'err'); el('ub-password').focus(); return; }
+    ub.busy = true; el('ub-apply').disabled = true;
+    status(`<span class="dspinner"></span> Melepas ${sel.length} IP… (UFW bisa butuh ~1 detik per IP)`);
+    try {
+      const res = await fetch('/api/unban-bulk', {
+        method: 'POST', cache: 'no-store',
+        headers: { 'Content-Type': 'application/json', 'X-ZMT-Request': 'unban-bulk' },
+        body: JSON.stringify({ items: sel.map(r => ({ ip: r.ip, method: r.method, jail: r.jail })), confirm: el('ub-confirm').value.trim(), password: pwd }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (d.bans) ban.state = d.bans;
+      if (!d.results) throw new Error(d.error || `HTTP ${res.status}`);
+      el('ub-password').value = '';
+      const skipped = d.results.filter(r => r.skipped).length;
+      el('ub-results').innerHTML = `<table class="mini-table"><colgroup><col style="width:150px"><col style="width:120px"><col></colgroup><tbody>${
+        d.results.map(r => `<tr><td class="mono">${esc(r.ip)}</td><td class="dmuted">${esc(r.method === 'ufw' ? 'UFW' : 'Fail2ban ' + r.jail)}</td>
+          <td class="wrap">${r.skipped ? '<span class="dmuted">sudah tidak diblokir</span>' : r.ok ? '<span class="fw-ok">dilepas</span>'
+            : '<span class="fw-fail">GAGAL</span> ' + esc(r.msg)}</td></tr>`).join('')}</tbody></table>`;
+      const msg = `${d.unbanned} dilepas${d.failed ? `, ${d.failed} gagal` : ''}${skipped ? `, ${skipped} sudah tidak diblokir` : ''}`;
+      status((d.failed ? '⚠ ' : '✓ ') + esc(msg), d.failed ? 'err' : 'ok');
+      showToast(msg, d.failed ? 'warning' : 'success');
+      d.results.filter(r => r.ok).forEach(r => ub.sel.delete(`${r.ip}|${r.method === 'ufw' ? 'ufw' : 'fail2ban:' + r.jail}`));
+      el('ub-apply').hidden = true;
+      renderIps();
+      loadFirewall();
+    } catch (err) {
+      status('✕ ' + esc(err.message), 'err');
+      el('ub-apply').disabled = false;
+    } finally {
+      ub.busy = false;
+    }
+  });
 }
 
 async function banAction(ip, act, btn) {
@@ -1482,6 +1641,7 @@ function initViews() {
   }));
   document.getElementById('alerts-refresh-btn').addEventListener('click', () => { loadAlerts(); loadFirewall(); });
   initFirewall();
+  initBulkUnban();
   initAdvice();
   initZimbraVersion();
   window.addEventListener('hashchange', () => showView(location.hash.slice(1) || 'tracker'));

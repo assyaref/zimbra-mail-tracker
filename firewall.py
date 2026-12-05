@@ -307,3 +307,42 @@ def unban(ip, method, jail=""):
     _run([SYSTEMCTL, "reset-failed", unit + ".timer", unit + ".service"])
     text = (out + err).strip()[:200]
     return rc == 0, [f"ufw delete deny from {ip} rc={rc}" + (f": {text}" if text else "")]
+
+
+# ── Bulk unban ────────────────────────────────────────────────────────────────
+
+BULK_UNBAN_MAX = 50
+
+
+def unban_many(items):
+    """items: [(ip, method, jail)] with validated IPs. Fail2ban IPs are released with one
+    `unbanip` call per jail (fallback per IP on error); UFW rules are deleted one by one.
+    Returns [{"ip", "method", "jail", "ok", "msg"}] in input order."""
+    results = {}
+    by_jail = {}
+    for ip, method, jail in items:
+        if method not in BAN_METHODS:
+            raise FirewallError("metode harus fail2ban atau ufw")
+        if method == "fail2ban":
+            if not jail or not re.fullmatch(r"[\w.-]+", jail):
+                raise FirewallError("jail tidak valid")
+            by_jail.setdefault(jail, []).append(ip)
+    for jail, ips in by_jail.items():
+        rc, out, err = _run([F2B, "set", jail, "unbanip"] + ips, timeout=60)
+        if rc == 0:
+            for ip in ips:
+                results[(ip, "fail2ban", jail)] = (True, f"fail2ban {jail} unbanip")
+            continue
+        for ip in ips:   # versi lama tanpa multi-IP, atau satu IP bermasalah
+            ok, log = unban(ip, "fail2ban", jail)
+            results[(ip, "fail2ban", jail)] = (ok, log[0] if log else "")
+    for ip, method, jail in items:
+        if method == "ufw":
+            ok, log = unban(ip, "ufw")
+            results[(ip, "ufw", "")] = (ok, log[0] if log else "")
+    out = []
+    for ip, method, jail in items:
+        key = (ip, method, jail if method == "fail2ban" else "")
+        ok, msg = results.get(key, (False, "tidak diproses"))
+        out.append({"ip": ip, "method": method, "jail": key[2], "ok": ok, "msg": msg[:200]})
+    return out

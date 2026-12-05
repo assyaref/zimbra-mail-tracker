@@ -1462,3 +1462,16 @@ img.logo-emblem { display: block; object-fit: contain; animation: seal-glow 3s e
   50%      { box-shadow: 0 0 22px rgba(201,162,39,0.60), 0 0 4px rgba(0,255,65,0.35); }
 }
 @media (prefers-reduced-motion: reduce) { img.logo-emblem { animation: none; } }
+
+/* ── Buka blokir massal ── */
+.ub-search { width: 150px; }
+.ub-pick { padding: 3px 9px; font-size: 10px; }
+.ub-pick:disabled, #ub-open:disabled { opacity: 0.4; cursor: default; }
+.ub-pager { display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 8px; font-size: 10px; }
+.ub-summary { font-size: 11px; color: var(--white); line-height: 1.6; }
+.ub-summary ul { margin: 4px 0 6px; padding-left: 18px; color: var(--muted); }
+.ub-iplist { max-height: 90px; overflow-y: auto; font-size: 10px; color: var(--green-dim); overflow-wrap: anywhere;
+             border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; background: #010803; }
+.ub-results { max-height: 220px; overflow-y: auto; }
+.ub-results:empty { display: none; }
+@media (max-width: 560px) { .ub-search { width: 100%; } }
