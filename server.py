@@ -12,6 +12,7 @@ import json
 import time
 import base64
 import hashlib
+import re
 import secrets
 import socket
 import threading
@@ -886,6 +887,92 @@ class TrackerHandler(BaseHTTPRequestHandler):
                 db.add_firewall_audit(user, ip, svc, action, minutes, ok, log_lines)
                 self._send_json({"ok": ok, "log": log_lines, "status": firewall.status(_fw_revert_at()),
                                  "audit": db.list_firewall_audit(8)}, 200 if ok else 500)
+            finally:
+                _fw_lock.release()
+            return
+
+        # Buka blokir massal (password + konfirmasi jumlah, audit per IP)
+        if path == "/api/unban-bulk":
+            ip = self.client_address[0]
+            if not _limits_editable():
+                self._send_json({"error": "Buka blokir dinonaktifkan (login dashboard tidak aktif)"}, 403)
+                return
+            origin = self.headers.get("Origin", "")
+            host = self.headers.get("Host", "")
+            if self.headers.get("X-ZMT-Request", "") != "unban-bulk" or (origin and urlparse(origin).netloc != host):
+                self._send_json({"error": "Permintaan ditolak (CSRF check)"}, 403)
+                return
+            try:
+                data = json.loads(body.decode("utf-8")) if body else {}
+                if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+                    raise ValueError
+            except ValueError:
+                self._send_json({"error": "JSON tidak valid"}, 400)
+                return
+            items, seen = [], set()
+            try:
+                for it in data["items"]:
+                    if not isinstance(it, dict):
+                        raise firewall.FirewallError("item tidak valid")
+                    method = it.get("method")
+                    if method not in firewall.BAN_METHODS:
+                        raise firewall.FirewallError("metode harus fail2ban atau ufw")
+                    target = str(firewall.ipaddress.ip_address(str(it.get("ip", "")).strip()))
+                    jail = str(it.get("jail") or "") if method == "fail2ban" else ""
+                    if method == "fail2ban" and not re.fullmatch(r"[\w.-]+", jail):
+                        raise firewall.FirewallError(f"jail tidak valid untuk {target}")
+                    if (target, method, jail) not in seen:
+                        seen.add((target, method, jail))
+                        items.append((target, method, jail))
+            except ValueError as e:
+                self._send_json({"error": str(e) if isinstance(e, firewall.FirewallError) else "alamat IP tidak valid"}, 400)
+                return
+            if not items:
+                self._send_json({"error": "Tidak ada IP yang dipilih"}, 400)
+                return
+            if len(items) > firewall.BULK_UNBAN_MAX:
+                self._send_json({"error": f"Maksimal {firewall.BULK_UNBAN_MAX} IP per aksi"}, 400)
+                return
+            if str(data.get("confirm", "")).strip() != str(len(items)):
+                self._send_json({"error": f"Ketik {len(items)} untuk konfirmasi"}, 400)
+                return
+            if _login_blocked(ip):
+                self._send_json({"error": "Terlalu banyak percobaan password, coba lagi nanti"}, 429)
+                return
+            pwd = data.get("password", "")
+            if not isinstance(pwd, str) or not _verify_password(pwd, _runtime_cfg.get("password_hash", "")):
+                _login_failed(ip)
+                print(f"[WARN] bulk unban: wrong password from {ip}")
+                self._send_json({"error": "Password salah"}, 401)
+                return
+            if not _fw_lock.acquire(blocking=False):
+                self._send_json({"error": "Perubahan lain sedang diproses"}, 409)
+                return
+            try:
+                user = _runtime_cfg.get("username", "")
+                current = firewall.banned_ips()
+                todo, results = [], []
+                for target, method, jail in items:
+                    src = "ufw" if method == "ufw" else f"fail2ban:{jail}"
+                    if src in current.get(target, []):
+                        todo.append((target, method, jail))
+                    else:
+                        results.append({"ip": target, "method": method, "jail": jail, "ok": True,
+                                         "skipped": True, "msg": "sudah tidak diblokir"})
+                try:
+                    results += firewall.unban_many(todo)
+                except firewall.FirewallError as e:
+                    results += [{"ip": t, "method": m, "jail": j, "ok": False, "msg": str(e)} for t, m, j in todo]
+                for r in results:
+                    if r.get("skipped"):
+                        continue
+                    db.add_firewall_audit(user, ip, r["method"], f"unban {r['ip']} (massal)", None, r["ok"], [r["msg"]])
+                n_ok = sum(1 for r in results if r["ok"] and not r.get("skipped"))
+                n_fail = sum(1 for r in results if not r["ok"])
+                print(f"[INFO] bulk unban by {user}@{ip}: {n_ok} ok, {n_fail} failed, "
+                      f"{len(results) - n_ok - n_fail} skipped")
+                self._send_json({"ok": n_fail == 0, "results": results, "unbanned": n_ok, "failed": n_fail,
+                                 "bans": _ban_state(), "audit": db.list_firewall_audit(8)}, 200 if n_fail == 0 else 207)
             finally:
                 _fw_lock.release()
             return
