@@ -502,6 +502,38 @@
   </div>
 </div>
 
+<!-- ══ MODAL: BLOKIR MASSAL ══════════════════════════════ -->
+<div class="modal-overlay" id="bb-modal" role="dialog" aria-modal="true" aria-labelledby="bb-modal-title">
+  <div class="modal-box limits-modal-box">
+    <div class="modal-header">
+      <span id="bb-modal-title">⛔ BLOKIR MASSAL</span>
+      <button class="modal-close" id="bb-modal-close" type="button" aria-label="Tutup">✕</button>
+    </div>
+    <form id="bb-form" class="limits-form" autocomplete="off" novalidate>
+      <div class="lf-intro" id="bb-method-info"></div>
+      <label class="lf-field">
+        <span class="lf-label">Daftar IP (satu per baris, atau pisahkan dengan koma/spasi) · maks 50</span>
+        <textarea id="bb-ips" class="bb-ips" rows="6" spellcheck="false"></textarea>
+        <span class="lf-help" id="bb-count"></span>
+      </label>
+      <label class="lf-field">
+        <span class="lf-label">Ketik <code id="bb-confirm-word"></code> (jumlah IP) untuk konfirmasi</span>
+        <span class="lf-input"><input type="text" id="bb-confirm" inputmode="numeric" autocomplete="off" spellcheck="false"></span>
+      </label>
+      <label class="lf-field">
+        <span class="lf-label">Konfirmasi password dashboard</span>
+        <span class="lf-input"><input type="password" id="bb-password" autocomplete="current-password" required></span>
+      </label>
+      <div id="bb-status" class="lf-status" role="status" aria-live="polite"></div>
+      <div class="ub-results" id="bb-results"></div>
+      <div class="lf-actions">
+        <button type="button" class="tb-btn" id="bb-cancel">Batal</button>
+        <button type="submit" class="tb-btn lf-apply" id="bb-apply">Blokir</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <!-- ══ MODAL: BUKA BLOKIR MASSAL ═════════════════════════ -->
 <div class="modal-overlay" id="ub-modal" role="dialog" aria-modal="true" aria-labelledby="ub-modal-title">
   <div class="modal-box limits-modal-box">

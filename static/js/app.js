@@ -945,6 +945,7 @@ const FW_RISK = {
 const fw = { data: null, editable: false, svc: null, action: null, minutes: 15, timer: null };
 const ban = { ips: [], state: null, method: null, minutes: 1440, busy: false };
 const ub = { sel: new Set(), filter: '', q: '', page: 1, perPage: 25, max: 50, busy: false };
+const bb = { sel: new Set(), max: 50, busy: false };
 const BAN_DUR = { 60: '1 jam', 1440: '24 jam', 10080: '7 hari' };
 
 function fmtCountdown(sec) {
@@ -1355,6 +1356,8 @@ function renderIps() {
       ${ban.method === 'ufw' ? `<label>selama <select class="tb-select" id="ban-minutes">${Object.entries(BAN_DUR).map(([v, l]) =>
         `<option value="${v}" ${+v === ban.minutes ? 'selected' : ''}>${l}</option>`).join('')}</select></label>`
         : '<span class="dmuted">durasi mengikuti bantime jail</span>'}
+      <button class="tb-btn ban-btn" type="button" id="bb-open" ${bb.sel.size ? '' : 'disabled'}>⛔ Blokir terpilih (${bb.sel.size})</button>
+      <button class="tb-btn ub-pick" type="button" id="bb-paste">+ Tempel daftar IP</button>
     </div>`;
 
   const banCell = (ip) => {
@@ -1364,10 +1367,14 @@ function renderIps() {
     return canBan ? `<button class="tb-btn ban-btn" type="button" data-ip="${esc(ip)}" data-act="ban">⛔ BAN</button>` : '';
   };
 
+  for (const k of [...bb.sel]) if (banOf(k) || !ips.some(r => r.ip === k)) bb.sel.delete(k);
+  const pickable = ips.filter(r => !banOf(r.ip));
+  const cbCell = (r) => !canBan ? '' : `<td>${banOf(r.ip) ? '' : `<input type="checkbox" class="bb-cb" data-ip="${esc(r.ip)}" aria-label="Pilih ${esc(r.ip)}" ${bb.sel.has(r.ip) ? 'checked' : ''}>`}</td>`;
   const table = ips.length ? `<table class="mini-table">
-      <colgroup><col style="width:150px"><col style="width:80px"><col style="width:90px"><col><col style="width:160px"></colgroup>
-      <thead><tr><th>IP</th><th class="num">Injeksi</th><th class="num">Gagal login</th><th>Terakhir</th><th>Blokir</th></tr></thead>
-      <tbody>${ips.map(r => `<tr><td class="mono">${esc(r.ip)}</td><td class="num ${r.injection ? 'txt-red' : ''}">${fmtNum(r.injection)}</td>
+      <colgroup>${canBan ? '<col style="width:34px">' : ''}<col style="width:150px"><col style="width:80px"><col style="width:90px"><col><col style="width:160px"></colgroup>
+      <thead><tr>${canBan ? `<th><input type="checkbox" id="bb-all" aria-label="Pilih semua yang belum diblokir" ${pickable.length && pickable.every(r => bb.sel.has(r.ip)) ? 'checked' : ''} ${pickable.length ? '' : 'disabled'}></th>` : ''}
+        <th>IP</th><th class="num">Injeksi</th><th class="num">Gagal login</th><th>Terakhir</th><th>Blokir</th></tr></thead>
+      <tbody>${ips.map(r => `<tr>${cbCell(r)}<td class="mono">${esc(r.ip)}</td><td class="num ${r.injection ? 'txt-red' : ''}">${fmtNum(r.injection)}</td>
         <td class="num ${r.sasl_fail ? 'txt-amber' : ''}">${fmtNum(r.sasl_fail)}</td><td class="dmuted nowrap">${esc(r.last)}</td>
         <td class="nowrap">${banCell(r.ip)}</td></tr>`).join('')}</tbody></table>` : '<div class="dnote">Tidak ada event dalam 7 hari.</div>';
 
@@ -1377,7 +1384,113 @@ function renderIps() {
   if (ms) ms.addEventListener('change', () => { ban.method = ms.value; renderIps(); });
   const mm = document.getElementById('ban-minutes');
   if (mm) mm.addEventListener('change', () => { ban.minutes = parseInt(mm.value); });
-  box.querySelectorAll('.ban-btn').forEach(b => b.addEventListener('click', () => banAction(b.dataset.ip, b.dataset.act, b)));
+  box.querySelectorAll('.ban-btn[data-ip]').forEach(b => b.addEventListener('click', () => banAction(b.dataset.ip, b.dataset.act, b)));
+  box.querySelectorAll('.bb-cb').forEach(cb => cb.addEventListener('change', () => {
+    cb.checked ? bb.sel.add(cb.dataset.ip) : bb.sel.delete(cb.dataset.ip); renderIps();
+  }));
+  document.getElementById('bb-all')?.addEventListener('change', e => {
+    pickable.forEach(r => e.target.checked ? bb.sel.add(r.ip) : bb.sel.delete(r.ip)); renderIps();
+  });
+  document.getElementById('bb-open')?.addEventListener('click', () => bbOpen([...bb.sel]));
+  document.getElementById('bb-paste')?.addEventListener('click', () => bbOpen([]));
+}
+
+// ── Blokir massal ──────────────────────────────────────────
+function bbParse() {
+  const out = [];
+  for (const x of document.getElementById('bb-ips').value.split(/[\s,;]+/)) {
+    const v = x.trim();
+    if (v && !out.includes(v)) out.push(v);
+  }
+  return out;
+}
+
+function bbUpdateCount() {
+  const n = bbParse().length;
+  const el = id => document.getElementById(id);
+  el('bb-count').innerHTML = n > bb.max ? `<span class="txt-red">${n} IP, melebihi batas ${bb.max}</span>` : `${n} IP unik`;
+  el('bb-confirm-word').textContent = String(n);
+}
+
+function bbOpen(ips) {
+  const el = id => document.getElementById(id);
+  const o = (ban.state || {}).options || {};
+  el('bb-method-info').innerHTML = ban.method === 'ufw'
+    ? `Metode: <b>UFW deny</b> selama <b>${esc(BAN_DUR[ban.minutes])}</b>. Setiap IP mendapat timer buka-blokir otomatis.`
+    : `Metode: <b>Fail2ban</b>, jail <b>${esc((o.fail2ban || {}).jail || '?')}</b>. Lama blokir mengikuti bantime jail.`;
+  el('bb-ips').value = ips.join('\n');
+  el('bb-confirm').value = ''; el('bb-password').value = '';
+  el('bb-status').textContent = ''; el('bb-status').className = 'lf-status';
+  el('bb-results').innerHTML = '';
+  el('bb-apply').disabled = false; el('bb-apply').hidden = false;
+  bbUpdateCount();
+  el('bb-modal').classList.add('show');
+  setTimeout(() => (ips.length ? el('bb-confirm') : el('bb-ips')).focus(), 50);
+}
+
+function bbClose() {
+  if (bb.busy) return;
+  document.getElementById('bb-modal').classList.remove('show');
+  document.getElementById('bb-password').value = '';
+}
+
+function initBulkBan() {
+  const modal = document.getElementById('bb-modal');
+  if (!modal) return;
+  const el = id => document.getElementById(id);
+  const status = (m, c = '') => { el('bb-status').innerHTML = m; el('bb-status').className = 'lf-status' + (c ? ' ' + c : ''); };
+  el('bb-modal-close').addEventListener('click', bbClose);
+  el('bb-cancel').addEventListener('click', bbClose);
+  modal.addEventListener('click', e => { if (e.target === modal) bbClose(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && modal.classList.contains('show')) bbClose(); });
+  el('bb-ips').addEventListener('input', bbUpdateCount);
+  el('bb-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (bb.busy) return;
+    const ips = bbParse();
+    if (!ips.length) { status('Masukkan minimal satu IP.', 'err'); el('bb-ips').focus(); return; }
+    if (ips.length > bb.max) { status(`Maksimal ${bb.max} IP per aksi.`, 'err'); return; }
+    if (el('bb-confirm').value.trim() !== String(ips.length)) { status(`Ketik <code>${ips.length}</code> untuk konfirmasi.`, 'err'); el('bb-confirm').focus(); return; }
+    const pwd = el('bb-password').value;
+    if (!pwd) { status('Masukkan password dashboard.', 'err'); el('bb-password').focus(); return; }
+    bb.busy = true; el('bb-apply').disabled = true;
+    status(`<span class="dspinner"></span> Memblokir ${ips.length} IP…${ban.method === 'ufw' ? ' (UFW bisa butuh ~1–2 detik per IP)' : ''}`);
+    try {
+      const body = { ips, method: ban.method, confirm: el('bb-confirm').value.trim(), password: pwd };
+      if (ban.method === 'ufw') body.minutes = ban.minutes;
+      const res = await fetch('/api/ban-bulk', {
+        method: 'POST', cache: 'no-store',
+        headers: { 'Content-Type': 'application/json', 'X-ZMT-Request': 'ban-bulk' },
+        body: JSON.stringify(body),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (d.bans) ban.state = d.bans;
+      if (!d.results) throw new Error(d.error || `HTTP ${res.status}`);
+      el('bb-password').value = '';
+      const skipped = d.results.filter(r => r.skipped).length;
+      el('bb-results').innerHTML = `<table class="mini-table"><colgroup><col style="width:170px"><col></colgroup><tbody>${
+        d.results.map(r => `<tr><td class="mono">${esc(r.ip)}</td><td class="wrap">${
+          r.skipped ? `<span class="dmuted">${esc(r.msg)}</span>` : r.refused ? `<span class="txt-amber">DITOLAK</span> ${esc(r.msg)}`
+          : r.ok ? '<span class="fw-ok">diblokir</span>' : '<span class="fw-fail">GAGAL</span> ' + esc(r.msg)}</td></tr>`).join('')}</tbody></table>`;
+      const parts = [`${d.banned} diblokir`];
+      if (d.refused) parts.push(`${d.refused} ditolak`);
+      if (d.failed) parts.push(`${d.failed} gagal`);
+      if (skipped) parts.push(`${skipped} dilewati`);
+      const msg = parts.join(', ');
+      const bad = d.failed || d.refused;
+      status((bad ? '⚠ ' : '✓ ') + esc(msg), bad ? 'err' : 'ok');
+      showToast(msg, bad ? 'warning' : 'success');
+      bb.sel.clear();
+      el('bb-apply').hidden = true;
+      renderIps();
+      loadFirewall();
+    } catch (err) {
+      status('✕ ' + esc(err.message), 'err');
+      el('bb-apply').disabled = false;
+    } finally {
+      bb.busy = false;
+    }
+  });
 }
 
 // ── Daftar IP diblokir + buka blokir massal ────────────────
@@ -1642,6 +1755,7 @@ function initViews() {
   document.getElementById('alerts-refresh-btn').addEventListener('click', () => { loadAlerts(); loadFirewall(); });
   initFirewall();
   initBulkUnban();
+  initBulkBan();
   initAdvice();
   initZimbraVersion();
   window.addEventListener('hashchange', () => showView(location.hash.slice(1) || 'tracker'));

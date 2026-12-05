@@ -891,6 +891,108 @@ class TrackerHandler(BaseHTTPRequestHandler):
                 _fw_lock.release()
             return
 
+        # Blokir massal (password + konfirmasi jumlah, validasi & audit per IP)
+        if path == "/api/ban-bulk":
+            ip = self.client_address[0]
+            if not _limits_editable():
+                self._send_json({"error": "Blokir IP dinonaktifkan (login dashboard tidak aktif)"}, 403)
+                return
+            origin = self.headers.get("Origin", "")
+            host = self.headers.get("Host", "")
+            if self.headers.get("X-ZMT-Request", "") != "ban-bulk" or (origin and urlparse(origin).netloc != host):
+                self._send_json({"error": "Permintaan ditolak (CSRF check)"}, 403)
+                return
+            try:
+                data = json.loads(body.decode("utf-8")) if body else {}
+                if not isinstance(data, dict) or not isinstance(data.get("ips"), list):
+                    raise ValueError
+            except ValueError:
+                self._send_json({"error": "JSON tidak valid"}, 400)
+                return
+            method = data.get("method")
+            if method not in firewall.BAN_METHODS:
+                self._send_json({"error": "metode harus fail2ban atau ufw"}, 400)
+                return
+            minutes = data.get("minutes")
+            if method == "ufw" and (isinstance(minutes, bool) or minutes not in firewall.BAN_DURATIONS_MIN):
+                self._send_json({"error": "Pilih durasi 1 jam, 24 jam, atau 7 hari"}, 400)
+                return
+            raw = []
+            for x in data["ips"]:
+                x = str(x).strip()
+                if x and x not in raw:
+                    raw.append(x)
+            if not raw:
+                self._send_json({"error": "Tidak ada IP yang dipilih"}, 400)
+                return
+            if len(raw) > firewall.BULK_BAN_MAX:
+                self._send_json({"error": f"Maksimal {firewall.BULK_BAN_MAX} IP per aksi"}, 400)
+                return
+            if str(data.get("confirm", "")).strip() != str(len(raw)):
+                self._send_json({"error": f"Ketik {len(raw)} untuk konfirmasi"}, 400)
+                return
+            if _login_blocked(ip):
+                self._send_json({"error": "Terlalu banyak percobaan password, coba lagi nanti"}, 429)
+                return
+            pwd = data.get("password", "")
+            if not isinstance(pwd, str) or not _verify_password(pwd, _runtime_cfg.get("password_hash", "")):
+                _login_failed(ip)
+                print(f"[WARN] bulk ban: wrong password from {ip}")
+                self._send_json({"error": "Password salah"}, 401)
+                return
+            if not _fw_lock.acquire(blocking=False):
+                self._send_json({"error": "Perubahan lain sedang diproses"}, 409)
+                return
+            try:
+                user = _runtime_cfg.get("username", "")
+                jail_pref = _runtime_cfg.get("ban_jail", "")
+                whitelist = _ban_whitelist()
+                current = firewall.banned_ips()
+                f2b_jail = firewall.ban_options(jail_pref)["fail2ban"]["jail"] if method == "fail2ban" else None
+                results, todo = {}, []
+                for x in raw:
+                    try:
+                        target = firewall.validate_ban_target(x, ip, whitelist)
+                    except firewall.FirewallError as e:
+                        results[x] = {"ip": x, "ok": False, "refused": True, "msg": str(e)}
+                        continue
+                    src = "ufw" if method == "ufw" else f"fail2ban:{f2b_jail}"
+                    if src in current.get(target, []):
+                        results[x] = {"ip": target, "ok": True, "skipped": True, "msg": "sudah diblokir"}
+                    elif target in todo:
+                        results[x] = {"ip": target, "ok": True, "skipped": True, "msg": "duplikat"}
+                    else:
+                        todo.append(target)
+                        results[x] = None
+                jail = None
+                try:
+                    done, jail = firewall.ban_many(todo, method, minutes if method == "ufw" else None, jail_pref)
+                except firewall.FirewallError as e:
+                    done = [{"ip": t, "ok": False, "msg": str(e)} for t in todo]
+                by_ip = {r["ip"]: r for r in done}
+                for x in raw:
+                    if results[x] is None:
+                        t = firewall.validate_ban_target(x, ip, whitelist)
+                        results[x] = by_ip.get(t, {"ip": t, "ok": False, "msg": "tidak diproses"})
+                out = [results[x] for x in raw]
+                svc = "fail2ban" if method == "fail2ban" else "ufw"
+                for r in out:
+                    if r.get("skipped") or r.get("refused"):
+                        continue
+                    db.add_firewall_audit(user, ip, svc, f"ban {r['ip']} (massal)", minutes if method == "ufw" else None,
+                                          r["ok"], [r["msg"]])
+                n_ok = sum(1 for r in out if r["ok"] and not r.get("skipped"))
+                n_fail = sum(1 for r in out if not r["ok"] and not r.get("refused"))
+                n_ref = sum(1 for r in out if r.get("refused"))
+                print(f"[INFO] bulk ban via {method}{'/' + jail if jail else ''} by {user}@{ip}: "
+                      f"{n_ok} ok, {n_fail} failed, {n_ref} refused")
+                self._send_json({"ok": n_fail == 0 and n_ref == 0, "results": out, "banned": n_ok, "failed": n_fail,
+                                 "refused": n_ref, "jail": jail, "bans": _ban_state(), "audit": db.list_firewall_audit(8)},
+                                200 if n_fail == 0 and n_ref == 0 else 207)
+            finally:
+                _fw_lock.release()
+            return
+
         # Buka blokir massal (password + konfirmasi jumlah, audit per IP)
         if path == "/api/unban-bulk":
             ip = self.client_address[0]

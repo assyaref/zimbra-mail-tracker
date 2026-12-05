@@ -1475,3 +1475,9 @@ img.logo-emblem { display: block; object-fit: contain; animation: seal-glow 3s e
 .ub-results { max-height: 220px; overflow-y: auto; }
 .ub-results:empty { display: none; }
 @media (max-width: 560px) { .ub-search { width: 100%; } }
+
+/* ── Blokir massal ── */
+.bb-ips { width: 100%; box-sizing: border-box; resize: vertical; min-height: 90px; background: #010803; color: var(--green);
+          border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; font-family: var(--font-mono); font-size: 11px; }
+.bb-ips:focus { outline: none; border-color: var(--green-dim); }
+#bb-open:disabled { opacity: 0.4; cursor: default; }
