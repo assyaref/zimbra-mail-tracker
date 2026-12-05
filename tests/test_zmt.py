@@ -239,5 +239,49 @@ check("fw: enable runs ufw --force enable and cancels timer", ok_ and any(c[-3:]
 FW._run = _orig
 db.add_firewall_audit("tester", "127.0.0.1", "ufw", "disable", 15, True, ["x"])
 check("fw: audit stored and listed", db.list_firewall_audit(3)[0]["minutes"] == 15)
+# 13) Ban IP (no real ufw/fail2ban/systemctl executed)
+check("ban: public IP accepted", FW.validate_ban_target(" 45.33.32.156 ", "203.0.113.9") == "45.33.32.156")
+check("ban: private/loopback/reserved refused", fw_rej(FW.validate_ban_target, "10.0.0.5") and fw_rej(FW.validate_ban_target, "127.0.0.1")
+      and fw_rej(FW.validate_ban_target, "192.168.1.1") and fw_rej(FW.validate_ban_target, "::1") and fw_rej(FW.validate_ban_target, "0.0.0.0"))
+check("ban: garbage / own IP / whitelist refused", fw_rej(FW.validate_ban_target, "1.2.3.4; rm -rf /")
+      and fw_rej(FW.validate_ban_target, "45.33.32.156", "45.33.32.156")
+      and fw_rej(FW.validate_ban_target, "45.33.32.156", "", ["45.33.32.0/24"]))
+check("ban: ipv4-mapped ipv6 normalized", FW.validate_ban_target("::ffff:45.33.32.156") == "45.33.32.156")
+check("ban: jail pick prefers sasl/zimbra", FW.pick_jail([{"name": "sshd"}, {"name": "postfix-sasl"}]) == "postfix-sasl"
+      and FW.pick_jail(["sshd", "zimbra-submission"]) == "zimbra-submission" and FW.pick_jail(["sshd"]) == "sshd"
+      and FW.pick_jail([]) is None and FW.pick_jail(["sshd"], "nope") is None)
+F2B_STATUS = "Status\n|- Number of jail:\t2\n`- Jail list:\tsshd, postfix-sasl\n"
+def fake_ban(cmd, timeout=30, ufw_active=True, timer_rc=0):
+    calls.append(cmd)
+    if cmd[:2] == [FW.SYSTEMCTL, "is-active"] and cmd[2] == "fail2ban": return 0, "active\n", ""
+    if cmd == [FW.F2B, "status"]: return 0, F2B_STATUS, ""
+    if cmd[:2] == [FW.F2B, "status"]: return 0, "Currently banned:\t1\nTotal banned:\t3\nBanned IP list:\t45.33.32.156\n", ""
+    if cmd == [FW.UFW, "status"]: return 0, "Status: active\n" if ufw_active else "Status: inactive\n", ""
+    if cmd[:3] == [FW.UFW, "show", "added"]: return 0, RULES + "ufw prepend deny from 198.51.100.7\n", ""
+    if cmd[0] == FW.SYSTEMD_RUN and any(c.startswith("--on-active") for c in cmd): return timer_rc, "", ""
+    return 0, "", ""
+calls.clear(); FW._run = fake_ban
+ok_, log_, jail_ = FW.ban("45.33.32.156", "fail2ban")
+check("ban: fail2ban banip on preferred jail", ok_ and jail_ == "postfix-sasl" and [FW.F2B, "set", "postfix-sasl", "banip", "45.33.32.156"] in calls)
+check("ban: banned list merges fail2ban + ufw", FW.banned_ips() == {"45.33.32.156": ["fail2ban:sshd", "fail2ban:postfix-sasl"], "198.51.100.7": ["ufw"]})
+check("ban: ufw needs valid duration", fw_rej(FW.ban, "45.33.32.156", "ufw", 15) and fw_rej(FW.ban, "45.33.32.156", "iptables", 60))
+calls.clear(); ok_, log_, _ = FW.ban("45.33.32.156", "ufw", 1440)
+timer = [c for c in calls if any(x.startswith("--on-active") for x in c)]
+deny = next(i for i, c in enumerate(calls) if "prepend" in c)
+check("ban: ufw unban timer (24h) created before deny rule", ok_ and timer and "--on-active=86400" in timer[0]
+      and timer[0][-5:] == [FW.UFW, "delete", "deny", "from", "45.33.32.156"] and calls.index(timer[0]) < deny)
+calls.clear(); FW._run = lambda cmd, timeout=30: fake_ban(cmd, timer_rc=1)
+ok_, log_, _ = FW.ban("45.33.32.156", "ufw", 60)
+check("ban: no unban timer -> IP NOT denied", not ok_ and not any("prepend" in c for c in calls))
+FW._run = lambda cmd, timeout=30: fake_ban(cmd, ufw_active=False)
+check("ban: ufw inactive refused", fw_rej(FW.ban, "45.33.32.156", "ufw", 60))
+calls.clear(); FW._run = fake_ban
+ok_, _ = FW.unban("45.33.32.156", "fail2ban", "postfix-sasl")
+check("ban: unban fail2ban", ok_ and [FW.F2B, "set", "postfix-sasl", "unbanip", "45.33.32.156"] in calls)
+check("ban: unban rejects bad jail name", fw_rej(FW.unban, "45.33.32.156", "fail2ban", "x; reboot"))
+calls.clear(); ok_, _ = FW.unban("198.51.100.7", "ufw")
+check("ban: unban ufw deletes rule and stops timer", ok_ and any(c[-5:] == [FW.UFW, "delete", "deny", "from", "198.51.100.7"] for c in calls)
+      and any(c[:2] == [FW.SYSTEMCTL, "stop"] and "zmt-unban-198-51-100-7.timer" in c for c in calls))
+FW._run = _orig
 print(f"\nRESULT: {ok} passed, {fail} failed")
 sys.exit(1 if fail else 0)

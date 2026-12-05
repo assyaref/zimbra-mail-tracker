@@ -943,6 +943,8 @@ const FW_RISK = {
   fail2ban: 'Saat Fail2ban mati, semua IP yang sedang diblokir dilepas dan brute-force SMTP/SSH tidak lagi diblokir.',
 };
 const fw = { data: null, editable: false, svc: null, action: null, minutes: 15, timer: null };
+const ban = { ips: [], state: null, method: null, minutes: 1440, busy: false };
+const BAN_DUR = { 60: '1 jam', 1440: '24 jam', 10080: '7 hari' };
 
 function fmtCountdown(sec) {
   sec = Math.max(0, Math.round(sec));
@@ -960,11 +962,14 @@ async function loadFirewall() {
     renderFirewall(d);
   } catch (e) {
     box.innerHTML = `<div class="dnote">Status firewall tidak terbaca: ${esc(e.message)}</div>`;
+    ban.state = { error: e.message, options: {}, banned: {} };
+    renderIps();
   }
 }
 
 function renderFirewall(d) {
   fw.data = d.status; fw.editable = !!d.editable;
+  if (d.bans) { ban.state = d.bans; renderIps(); }
   const st = d.status || {};
   const card = (svc) => {
     const s = st[svc] || {};
@@ -994,7 +999,7 @@ function renderFirewall(d) {
   document.getElementById('fw-audit').innerHTML = audit.length ? `<div class="fw-audit-title">Riwayat</div>
     <div class="mini-wrap"><table class="mini-table"><thead><tr><th>Waktu</th><th>Oleh</th><th>Layanan</th><th>Aksi</th><th>Hasil</th></tr></thead><tbody>
     ${audit.map(a => `<tr><td>${esc(a.ts)}</td><td>${esc(a.username || '')}${a.ip ? ' <span class="dmuted">' + esc(a.ip) + '</span>' : ''}</td>
-      <td>${esc(FW_LABEL[a.service] || a.service)}</td><td>${esc(a.action)}${a.minutes ? ' ' + a.minutes + ' mnt' : ''}</td>
+      <td>${esc(FW_LABEL[a.service] || a.service)}</td><td>${esc(a.action)}${a.minutes ? ' ' + esc(BAN_DUR[a.minutes] || a.minutes + ' mnt') : ''}</td>
       <td class="wrap">${a.ok ? '<span class="fw-ok">OK</span>' : '<span class="fw-fail">GAGAL</span> ' + esc((a.log || []).join(' | '))}</td></tr>`).join('')}
     </tbody></table></div>` : '';
   clearInterval(fw.timer);
@@ -1178,6 +1183,103 @@ function updateAlertsBadge(alerts) {
   b.className = 'nav-badge' + (alerts.some(a => a.severity === 'critical') ? ' crit' : '');
 }
 
+function banMethodsFor() {
+  const o = (ban.state || {}).options || {};
+  return ['fail2ban', 'ufw'].filter(m => (o[m] || {}).available);
+}
+
+function banOf(ip) {
+  return ((ban.state || {}).banned || {})[ip] || null;
+}
+
+function renderIps() {
+  const box = document.getElementById('alerts-ips');
+  if (!box) return;
+  const ips = ban.ips;
+  const o = (ban.state || {}).options || {};
+  const methods = banMethodsFor();
+  const canBan = fw.editable && methods.length > 0;
+  if (!ban.method || !methods.includes(ban.method)) ban.method = o.default || methods[0] || null;
+
+  let controls = '';
+  if (!ban.state) controls = '<div class="dnote">Memeriksa status blokir…</div>';
+  else if (ban.state.error) controls = `<div class="dnote">Status blokir tidak terbaca: ${esc(ban.state.error)}</div>`;
+  else if (!fw.editable) controls = '<div class="dnote">Blokir IP hanya tersedia bila login dashboard aktif.</div>';
+  else if (!methods.length) controls = '<div class="dnote">Blokir IP tidak tersedia: Fail2ban dan UFW tidak aktif.</div>';
+  else controls = `<div class="ban-controls">
+      <label>Blokir via <select class="tb-select" id="ban-method">${methods.map(m => `<option value="${m}" ${m === ban.method ? 'selected' : ''}>${
+        m === 'fail2ban' ? 'Fail2ban · jail ' + esc(o.fail2ban.jail) : 'UFW deny'}</option>`).join('')}</select></label>
+      ${ban.method === 'ufw' ? `<label>selama <select class="tb-select" id="ban-minutes">${Object.entries(BAN_DUR).map(([v, l]) =>
+        `<option value="${v}" ${+v === ban.minutes ? 'selected' : ''}>${l}</option>`).join('')}</select></label>`
+        : '<span class="dmuted">durasi mengikuti bantime jail</span>'}
+    </div>`;
+
+  const banCell = (ip) => {
+    const b = banOf(ip);
+    if (b) return `<span class="ban-tag" title="${esc(b.join(', '))}">DIBLOKIR</span>` +
+      (fw.editable ? ` <button class="tb-btn ban-btn ban-btn-un" type="button" data-ip="${esc(ip)}" data-act="unban">UNBAN</button>` : '');
+    return canBan ? `<button class="tb-btn ban-btn" type="button" data-ip="${esc(ip)}" data-act="ban">⛔ BAN</button>` : '';
+  };
+
+  const table = ips.length ? `<table class="mini-table">
+      <colgroup><col style="width:150px"><col style="width:80px"><col style="width:90px"><col><col style="width:160px"></colgroup>
+      <thead><tr><th>IP</th><th class="num">Injeksi</th><th class="num">Gagal login</th><th>Terakhir</th><th>Blokir</th></tr></thead>
+      <tbody>${ips.map(r => `<tr><td class="mono">${esc(r.ip)}</td><td class="num ${r.injection ? 'txt-red' : ''}">${fmtNum(r.injection)}</td>
+        <td class="num ${r.sasl_fail ? 'txt-amber' : ''}">${fmtNum(r.sasl_fail)}</td><td class="dmuted nowrap">${esc(r.last)}</td>
+        <td class="nowrap">${banCell(r.ip)}</td></tr>`).join('')}</tbody></table>` : '<div class="dnote">Tidak ada event dalam 7 hari.</div>';
+
+  // IP yang sedang diblokir tapi tidak ada di daftar teratas
+  const shown = new Set(ips.map(r => r.ip));
+  const others = Object.entries((ban.state || {}).banned || {}).filter(([ip]) => !shown.has(ip)).slice(0, 20);
+  const extra = others.length ? `<div class="fw-audit-title">Diblokir sekarang (lainnya)</div>
+    <table class="mini-table"><colgroup><col style="width:150px"><col><col style="width:160px"></colgroup><tbody>
+    ${others.map(([ip, m]) => `<tr><td class="mono">${esc(ip)}</td><td class="dmuted">${esc(m.join(', '))}</td><td class="nowrap">${banCell(ip)}</td></tr>`).join('')}
+    </tbody></table>` : '';
+
+  box.innerHTML = controls + table + extra;
+  const ms = document.getElementById('ban-method');
+  if (ms) ms.addEventListener('change', () => { ban.method = ms.value; renderIps(); });
+  const mm = document.getElementById('ban-minutes');
+  if (mm) mm.addEventListener('change', () => { ban.minutes = parseInt(mm.value); });
+  box.querySelectorAll('.ban-btn').forEach(b => b.addEventListener('click', () => banAction(b.dataset.ip, b.dataset.act, b)));
+}
+
+async function banAction(ip, act, btn) {
+  if (ban.busy) return;
+  let method = ban.method, jail = '';
+  if (act === 'unban') {
+    const b = banOf(ip) || [];
+    const f = b.find(x => x.startsWith('fail2ban:'));
+    if (b.includes('ufw')) method = 'ufw';
+    else if (f) { method = 'fail2ban'; jail = f.slice(9); }
+  }
+  const what = act === 'ban'
+    ? `Blokir ${ip} via ${method === 'ufw' ? 'UFW selama ' + BAN_DUR[ban.minutes] : 'Fail2ban (jail ' + ((ban.state.options.fail2ban || {}).jail || '?') + ')'}?`
+    : `Lepas blokir ${ip} (${method === 'ufw' ? 'UFW' : 'Fail2ban ' + jail})?`;
+  if (!confirm(what)) return;
+  ban.busy = true; btn.disabled = true; btn.textContent = '…';
+  try {
+    const body = { action: act, ip, method };
+    if (act === 'ban' && method === 'ufw') body.minutes = ban.minutes;
+    if (jail) body.jail = jail;
+    const res = await fetch('/api/ban', {
+      method: 'POST', cache: 'no-store',
+      headers: { 'Content-Type': 'application/json', 'X-ZMT-Request': 'ban' },
+      body: JSON.stringify(body),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (d.bans) ban.state = d.bans;
+    if (!res.ok || !d.ok) throw new Error(d.error || (d.log || []).join(' | ') || `HTTP ${res.status}`);
+    showToast(`${ip} ${act === 'ban' ? 'diblokir' : 'dilepas'}`, act === 'ban' ? 'warning' : 'success');
+    loadFirewall();
+  } catch (e) {
+    showToast(`Gagal: ${e.message}`, 'error', 5000);
+  } finally {
+    ban.busy = false;
+    renderIps();
+  }
+}
+
 async function loadAlerts(badgeOnly = false) {
   let d;
   try {
@@ -1209,13 +1311,8 @@ async function loadAlerts(badgeOnly = false) {
     { name: 'Gagal login SASL', color: '#ffb000', values: days.map(x => (byDay[x] || {}).sasl_fail || 0) },
   ], { mode: 'stack', height: 150, tipLabels: days });
 
-  const ips = d.top_ips || [];
-  document.getElementById('alerts-ips').innerHTML = ips.length ? `<table class="mini-table">
-      <colgroup><col style="width:150px"><col style="width:90px"><col style="width:90px"><col></colgroup>
-      <thead><tr><th>IP</th><th class="num">Injeksi</th><th class="num">Gagal login</th><th>Terakhir</th></tr></thead>
-      <tbody>${ips.map(r => `<tr><td class="mono">${esc(r.ip)}</td><td class="num ${r.injection ? 'txt-red' : ''}">${fmtNum(r.injection)}</td>
-        <td class="num ${r.sasl_fail ? 'txt-amber' : ''}">${fmtNum(r.sasl_fail)}</td><td class="dmuted nowrap">${esc(r.last)}</td></tr>`).join('')}</tbody></table>
-      <div class="dnote">Blokir IP (UFW/fail2ban) belum dilakukan otomatis.</div>` : '<div class="dnote">Tidak ada event dalam 7 hari.</div>';
+  ban.ips = d.top_ips || [];
+  renderIps();
 
   const inj = d.recent_injections || [];
   document.getElementById('alerts-injections').innerHTML = inj.length ? `<table class="mini-table">

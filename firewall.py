@@ -11,6 +11,7 @@ Safety model
     itself has ProtectSystem=full (/etc read-only) and ufw writes /etc/ufw.
 """
 
+import ipaddress
 import re
 import subprocess
 import time
@@ -154,3 +155,155 @@ def disable(service, minutes):
     if rc2 != 0:
         _stop_timer(service)
     return rc2 == 0, log
+
+
+# ── Ban / unban IP (one-click from the Alerts page) ───────────────────────────
+#
+#   * fail2ban: `fail2ban-client set <jail> banip <ip>`; the jail's own bantime
+#     decides when it is lifted.
+#   * ufw: `ufw prepend deny from <ip>` plus a transient systemd timer that
+#     deletes the rule again after the chosen duration (never permanent).
+#   * Private / loopback / reserved addresses, the admin's own IP and the
+#     configured whitelist can never be banned.
+
+BAN_METHODS = ("fail2ban", "ufw")
+BAN_DURATIONS_MIN = (60, 1440, 10080)   # 1 jam, 24 jam, 7 hari (hanya UFW)
+_PREFERRED_JAILS = ("postfix-sasl", "zimbra-smtp", "postfix", "zimbra", "sasl")
+
+
+def _unban_unit(ip):
+    return "zmt-unban-" + re.sub(r"[^0-9A-Fa-f]", "-", ip)
+
+
+def validate_ban_target(ip, requester_ip="", whitelist=()):
+    """Return the normalized IP string, or raise FirewallError."""
+    try:
+        addr = ipaddress.ip_address(str(ip).strip())
+    except ValueError:
+        raise FirewallError("alamat IP tidak valid")
+    if addr.version == 6 and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    if (addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_multicast
+            or addr.is_reserved or addr.is_unspecified):
+        raise FirewallError(f"{addr} adalah alamat lokal/privat/reserved, tidak diblokir")
+    try:
+        req = ipaddress.ip_address(str(requester_ip).strip()) if requester_ip else None
+        if req is not None and req.version == 6 and req.ipv4_mapped:
+            req = req.ipv4_mapped
+    except ValueError:
+        req = None
+    if req is not None and req == addr:
+        raise FirewallError("tidak bisa memblokir IP Anda sendiri")
+    for entry in whitelist or ():
+        try:
+            net = ipaddress.ip_network(str(entry).strip(), strict=False)
+        except ValueError:
+            continue
+        if addr in net:
+            raise FirewallError(f"{addr} ada di whitelist ({entry})")
+    return str(addr)
+
+
+def pick_jail(jails, preferred=""):
+    """Choose the fail2ban jail used for manual bans."""
+    names = [j["name"] if isinstance(j, dict) else j for j in (jails or [])]
+    if preferred:
+        return preferred if preferred in names else None
+    for p in _PREFERRED_JAILS:
+        for n in names:
+            if n == p:
+                return n
+    for p in _PREFERRED_JAILS:
+        for n in names:
+            if p in n:
+                return n
+    return names[0] if names else None
+
+
+def _f2b_banned(jail):
+    rc, out, _ = _run([F2B, "status", jail])
+    m = re.search(r"Banned IP list:\s*(.*)", out)
+    return set(m.group(1).split()) if rc == 0 and m else set()
+
+
+def _ufw_denied():
+    rc, out, _ = _run([UFW, "show", "added"])
+    if rc != 0:
+        return set()
+    return set(re.findall(r"^ufw (?:prepend |insert \d+ )?deny from (\S+)\s*$", out, re.M))
+
+
+def banned_ips():
+    """{ip: [methods]} for IPs currently blocked by fail2ban (any jail) or a ufw deny rule."""
+    out = {}
+    f2b = _f2b_status()
+    if f2b.get("active"):
+        for j in f2b.get("jails", []):
+            for ip in _f2b_banned(j["name"]):
+                out.setdefault(ip, []).append("fail2ban:" + j["name"])
+    for ip in _ufw_denied():
+        out.setdefault(ip, []).append("ufw")
+    return out
+
+
+def ban_options(jail_pref=""):
+    """Which ban methods can be used right now."""
+    f2b, ufw = _f2b_status(), _ufw_status()
+    jail = pick_jail(f2b.get("jails"), jail_pref) if f2b.get("active") else None
+    return {"fail2ban": {"available": bool(jail), "jail": jail},
+            "ufw": {"available": bool(ufw.get("active")), "durations": list(BAN_DURATIONS_MIN)},
+            "default": "fail2ban" if jail else ("ufw" if ufw.get("active") else None)}
+
+
+def ban(ip, method, minutes=None, jail_pref=""):
+    if method not in BAN_METHODS:
+        raise FirewallError("metode harus fail2ban atau ufw")
+    if method == "fail2ban":
+        f2b = _f2b_status()
+        if not f2b.get("active"):
+            raise FirewallError("Fail2ban tidak aktif")
+        jail = pick_jail(f2b.get("jails"), jail_pref)
+        if not jail:
+            raise FirewallError("Tidak ada jail Fail2ban untuk dipakai")
+        rc, out, err = _run([F2B, "set", jail, "banip", ip])
+        text = (out + err).strip()[:200]
+        return rc == 0, [f"fail2ban {jail} banip {ip} rc={rc}" + (f": {text}" if text else "")], jail
+    if minutes not in BAN_DURATIONS_MIN:
+        raise FirewallError("durasi harus 1 jam, 24 jam, atau 7 hari")
+    if not _ufw_status().get("active"):
+        raise FirewallError("UFW tidak aktif, aturan deny tidak akan berlaku")
+    # Safety timer first: never leave a ban without an expiry.
+    unit = _unban_unit(ip)
+    _run([SYSTEMCTL, "stop", unit + ".timer", unit + ".service"])
+    _run([SYSTEMCTL, "reset-failed", unit + ".timer", unit + ".service"])
+    rc, out, err = _run([SYSTEMD_RUN, "--unit=" + unit, f"--on-active={minutes * 60}",
+                         "--timer-property=AccuracySec=1s", "--collect", "--quiet",
+                         UFW, "delete", "deny", "from", ip])
+    if rc != 0:
+        return False, [f"timer unban gagal dibuat rc={rc}: {(out + err).strip()[:200]}", f"{ip} TIDAK diblokir"], None
+    rc2, out2, err2 = _run_outside_sandbox([UFW, "prepend", "deny", "from", ip])
+    if rc2 != 0:   # ufw lama tanpa 'prepend', atau belum ada aturan sama sekali
+        rc2, out2, err2 = _run_outside_sandbox([UFW, "deny", "from", ip])
+    text = (out2 + err2).strip()[:200]
+    log = [f"timer {unit}.timer: dibuka lagi dalam {minutes // 60} jam",
+           f"ufw deny from {ip} rc={rc2}" + (f": {text}" if text else "")]
+    if rc2 != 0:
+        _run([SYSTEMCTL, "stop", unit + ".timer"])
+    return rc2 == 0, log, None
+
+
+def unban(ip, method, jail=""):
+    if method not in BAN_METHODS:
+        raise FirewallError("metode harus fail2ban atau ufw")
+    if method == "fail2ban":
+        if not jail or not re.fullmatch(r"[\w.-]+", jail):
+            raise FirewallError("jail tidak valid")
+        rc, out, err = _run([F2B, "set", jail, "unbanip", ip])
+        text = (out + err).strip()[:200]
+        return rc == 0, [f"fail2ban {jail} unbanip {ip} rc={rc}" + (f": {text}" if text else "")]
+    rc, out, err = _run_outside_sandbox([UFW, "delete", "deny", "from", ip])
+    unit = _unban_unit(ip)
+    _run([SYSTEMCTL, "stop", unit + ".timer", unit + ".service"])
+    _run([SYSTEMCTL, "reset-failed", unit + ".timer", unit + ".service"])
+    text = (out + err).strip()[:200]
+    return rc == 0, [f"ufw delete deny from {ip} rc={rc}" + (f": {text}" if text else "")]
