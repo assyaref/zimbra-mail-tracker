@@ -346,3 +346,43 @@ def unban_many(items):
         ok, msg = results.get(key, (False, "tidak diproses"))
         out.append({"ip": ip, "method": method, "jail": key[2], "ok": ok, "msg": msg[:200]})
     return out
+
+
+# ── Bulk ban ──────────────────────────────────────────────────────────────────
+
+BULK_BAN_MAX = 50
+
+
+def ban_many(ips, method, minutes=None, jail_pref=""):
+    """ips: validated IP strings. Fail2ban: one `banip` call for all (fallback per IP);
+    UFW: ban() per IP, so every rule gets its own unban timer first.
+    Returns ([{"ip", "ok", "msg"}] in input order, jail or None)."""
+    if method not in BAN_METHODS:
+        raise FirewallError("metode harus fail2ban atau ufw")
+    if not ips:
+        return [], None
+    if method == "fail2ban":
+        f2b = _f2b_status()
+        if not f2b.get("active"):
+            raise FirewallError("Fail2ban tidak aktif")
+        jail = pick_jail(f2b.get("jails"), jail_pref)
+        if not jail:
+            raise FirewallError("Tidak ada jail Fail2ban untuk dipakai")
+        rc, out, err = _run([F2B, "set", jail, "banip"] + list(ips), timeout=60)
+        if rc == 0:
+            return [{"ip": ip, "ok": True, "msg": f"fail2ban {jail} banip"} for ip in ips], jail
+        res = []
+        for ip in ips:   # versi lama tanpa multi-IP
+            rc, out, err = _run([F2B, "set", jail, "banip", ip])
+            text = (out + err).strip()[:200]
+            res.append({"ip": ip, "ok": rc == 0, "msg": f"fail2ban {jail} banip rc={rc}" + (f": {text}" if text else "")})
+        return res, jail
+    if minutes not in BAN_DURATIONS_MIN:
+        raise FirewallError("durasi harus 1 jam, 24 jam, atau 7 hari")
+    if not _ufw_status().get("active"):
+        raise FirewallError("UFW tidak aktif, aturan deny tidak akan berlaku")
+    res = []
+    for ip in ips:
+        ok, log, _ = ban(ip, "ufw", minutes)
+        res.append({"ip": ip, "ok": ok, "msg": " · ".join(log)[:200]})
+    return res, None
