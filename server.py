@@ -13,6 +13,7 @@ import time
 import base64
 import hashlib
 import secrets
+import socket
 import threading
 import traceback
 import mimetypes
@@ -351,6 +352,22 @@ def _fw_required_ports():
     return sorted({22, int(_runtime_cfg.get("port", 9444))})
 
 
+def _ban_whitelist():
+    """Config `ban_whitelist` (IP/CIDR) plus this host's own addresses."""
+    wl = list(_runtime_cfg.get("ban_whitelist") or [])
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None):
+            wl.append(info[4][0])
+    except OSError:
+        pass
+    return wl
+
+
+def _ban_state():
+    jail_pref = _runtime_cfg.get("ban_jail", "")
+    return {"options": firewall.ban_options(jail_pref), "banned": firewall.banned_ips()}
+
+
 def _background_fw_watchdog():
     """Cadangan timer systemd: nyalakan lagi layanan yang lewat batas waktu nonaktifnya."""
     time.sleep(20)
@@ -592,7 +609,7 @@ class TrackerHandler(BaseHTTPRequestHandler):
         if path == "/api/firewall":
             st = firewall.status(_fw_revert_at())
             self._send_json({"status": st, "editable": _limits_editable(),
-                             "audit": db.list_firewall_audit(8)})
+                             "audit": db.list_firewall_audit(8), "bans": _ban_state()})
             return
 
         if path == "/api/limits":
@@ -832,6 +849,64 @@ class TrackerHandler(BaseHTTPRequestHandler):
                 print(f"[INFO] firewall {action} {svc} ({minutes or '-'} min) by {user}@{ip}: ok={ok}")
                 db.add_firewall_audit(user, ip, svc, action, minutes, ok, log_lines)
                 self._send_json({"ok": ok, "log": log_lines, "status": firewall.status(_fw_revert_at()),
+                                 "audit": db.list_firewall_audit(8)}, 200 if ok else 500)
+            finally:
+                _fw_lock.release()
+            return
+
+        # Ban / unban satu IP (sesi login wajib, tanpa password ulang, audit)
+        if path == "/api/ban":
+            ip = self.client_address[0]
+            if not _limits_editable():
+                self._send_json({"error": "Blokir IP dinonaktifkan (login dashboard tidak aktif)"}, 403)
+                return
+            origin = self.headers.get("Origin", "")
+            host = self.headers.get("Host", "")
+            if self.headers.get("X-ZMT-Request", "") != "ban" or (origin and urlparse(origin).netloc != host):
+                self._send_json({"error": "Permintaan ditolak (CSRF check)"}, 403)
+                return
+            try:
+                data = json.loads(body.decode("utf-8")) if body else {}
+                if not isinstance(data, dict):
+                    raise ValueError
+            except ValueError:
+                self._send_json({"error": "JSON tidak valid"}, 400)
+                return
+            action, method = data.get("action"), data.get("method")
+            if action not in ("ban", "unban") or method not in firewall.BAN_METHODS:
+                self._send_json({"error": "action/method tidak valid"}, 400)
+                return
+            minutes = data.get("minutes")
+            if isinstance(minutes, bool) or not isinstance(minutes, (int, type(None))):
+                minutes = None
+            try:
+                if action == "ban":
+                    target = firewall.validate_ban_target(data.get("ip", ""), ip, _ban_whitelist())
+                else:
+                    target = str(firewall.ipaddress.ip_address(str(data.get("ip", "")).strip()))
+            except (firewall.FirewallError, ValueError) as e:
+                self._send_json({"error": str(e) if isinstance(e, firewall.FirewallError) else "alamat IP tidak valid"}, 400)
+                return
+            if not _fw_lock.acquire(blocking=False):
+                self._send_json({"error": "Perubahan lain sedang diproses"}, 409)
+                return
+            try:
+                user = _runtime_cfg.get("username", "")
+                jail = None
+                try:
+                    if action == "ban":
+                        ok, log_lines, jail = firewall.ban(target, method, minutes if method == "ufw" else None,
+                                                           _runtime_cfg.get("ban_jail", ""))
+                    else:
+                        jail = data.get("jail", "") if method == "fail2ban" else None
+                        ok, log_lines = firewall.unban(target, method, jail or "")
+                except firewall.FirewallError as e:
+                    ok, log_lines = False, [str(e)]
+                svc = "fail2ban" if method == "fail2ban" else "ufw"
+                print(f"[INFO] {action} {target} via {method}{'/' + jail if jail else ''} by {user}@{ip}: ok={ok}")
+                db.add_firewall_audit(user, ip, svc, f"{action} {target}", minutes if method == "ufw" and action == "ban" else None,
+                                      ok, log_lines)
+                self._send_json({"ok": ok, "ip": target, "log": log_lines, "bans": _ban_state(),
                                  "audit": db.list_firewall_audit(8)}, 200 if ok else 500)
             finally:
                 _fw_lock.release()
