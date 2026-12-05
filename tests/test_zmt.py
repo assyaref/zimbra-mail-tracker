@@ -283,5 +283,40 @@ calls.clear(); ok_, _ = FW.unban("198.51.100.7", "ufw")
 check("ban: unban ufw deletes rule and stops timer", ok_ and any(c[-5:] == [FW.UFW, "delete", "deny", "from", "198.51.100.7"] for c in calls)
       and any(c[:2] == [FW.SYSTEMCTL, "stop"] and "zmt-unban-198-51-100-7.timer" in c for c in calls))
 FW._run = _orig
+# 14) Alert handling recommendations
+import alert_advice as AA
+own = {"203.0.113.250"}
+check("advice: never block loopback / LAN / own IP / junk", all(AA.blockable_ip(x, own) is None for x in
+      ["127.0.0.1", "10.20.0.5", "192.168.1.1", "::1", "203.0.113.250", "1.2.3.4; rm -rf /", "", None]))
+check("advice: public IP blockable", AA.blockable_ip("8.8.8.8", own) == "8.8.8.8")
+_own = AA._own_ips; AA._own_ips = lambda: set()
+adv = AA.advice_for("log_injection", {"ips": ["127.0.0.1", "8.8.4.4", "$(id)"]})
+blk = [x["cmd"] for x in adv["steps"] if x.get("cmd", "").startswith("ufw")]
+check("advice: injection block cmd lists only public IP", blk == ["ufw prepend deny from 8.8.4.4"])
+adv = AA.advice_for("sasl_bruteforce", {"ip": "8.8.4.4", "users": ["a@ex.com", "x'; rm -rf / #@e"]})
+txt = " ".join(x["text"] + x.get("cmd", "") for x in adv["steps"])
+check("advice: brute-force uses IP, drops malformed username", "banip 8.8.4.4" in txt and "rm -rf" not in txt and "a@ex.com" in txt)
+adv = AA.advice_for("high_volume_sender", {"sender": "bad'$(id)@ex.com"})
+check("advice: malformed sender never reaches a command", all("$(id)" not in x.get("cmd", "") for x in adv["steps"]) and adv["actions"][0]["value"] == "")
+AA._own_ips = _own
+codes = ["log_injection", "sasl_bruteforce", "high_volume_sender", "bounce_spike", "deferred_backlog", "deferred_pending",
+         "size_rejects", "near_size_limit", "sync_stale", "sync_error"]
+check("advice: every alert code has steps", all(AA.advice_for(c, {})["steps"] for c in codes))
+check("advice: alerts carry advice", all(a.get("advice") for a in db.compute_alerts({"sasl_fail_ip_24h": 1})["alerts"]))
+check("advice: category tips", AA.category_tip("Mailbox penuh").startswith("Kotak") and AA.category_tip("Error transport lokal (cek akun/transport)").startswith("Konfigurasi")
+      and AA.category_tip("xyz").startswith("Baca"))
+# 15) Zimbra version check (no network / zmcontrol)
+import zimbra_version as ZV
+zi = ZV.parse_zmcontrol("Release 10.1.20.GA.1048.UBUNTU24.64 UBUNTU24_64 FOSS edition.\n")
+check("version: zmcontrol parsed", zi and zi["version"] == "10.1.20" and zi["edition"] == "FOSS" and zi["build"] == "1048")
+check("version: garbage not parsed", ZV.parse_zmcontrol("zmcontrol: command not found") is None)
+rel = ["10.0.18", "10.1.16", "10.1.20", "10.1.21"]
+c1 = ZV.compare("10.1.20", rel)
+check("version: one patch behind", c1["status"] == "outdated" and c1["behind"] == 1 and c1["latest_in_line"] == "10.1.21"
+      and c1["release_notes"][0]["url"].endswith("/10.1.21") and c1["newer_major"] is None)
+check("version: current", ZV.compare("10.1.21", rel)["status"] == "current")
+check("version: newer major line reported", ZV.compare("10.0.18", rel)["newer_major"] == "10.1.21"
+      and ZV.compare("10.0.18", rel)["status"] == "current")
+check("version: numeric (not string) ordering", ZV.vtuple("10.1.9") < ZV.vtuple("10.1.10"))
 print(f"\nRESULT: {ok} passed, {fail} failed")
 sys.exit(1 if fail else 0)
